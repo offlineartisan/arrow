@@ -16,6 +16,7 @@
 // under the License.
 
 #include "arrow/util/bitmap_ops.h"
+#include "arrow/util/bitmap_ops_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -34,9 +35,78 @@
 #include "arrow/util/bit_util.h"
 #include "arrow/util/bitmap_reader.h"
 #include "arrow/util/bitmap_writer.h"
+#if defined(ARROW_HAVE_RUNTIME_AVX2) || defined(ARROW_HAVE_RUNTIME_AVX512)
+#  include "arrow/util/dispatch_internal.h"
+#endif
 #include "arrow/util/logging_internal.h"
 
 namespace arrow::internal {
+
+namespace {
+
+inline int64_t CountSetBitsAlignedScalarImpl(const uint64_t* u64_data,
+                                             int64_t aligned_words) {
+  int64_t count = 0;
+  const uint64_t* end = u64_data + aligned_words;
+
+  constexpr int64_t kCountUnrollFactor = 4;
+  const int64_t words_rounded = bit_util::RoundDown(aligned_words, kCountUnrollFactor);
+  std::array<int64_t, kCountUnrollFactor> count_unroll{};
+
+  // Unroll the loop for better performance
+  for (int64_t i = 0; i < words_rounded; i += kCountUnrollFactor) {
+    // (hand-unrolled as some gcc versions would unnest a nested `for` loop)
+    count_unroll[0] += std::popcount(u64_data[0]);
+    count_unroll[1] += std::popcount(u64_data[1]);
+    count_unroll[2] += std::popcount(u64_data[2]);
+    count_unroll[3] += std::popcount(u64_data[3]);
+    u64_data += kCountUnrollFactor;
+  }
+  for (int64_t k = 0; k < kCountUnrollFactor; k++) {
+    count += count_unroll[k];
+  }
+
+  // The trailing part
+  for (; u64_data < end; ++u64_data) {
+    count += std::popcount(*u64_data);
+  }
+  return count;
+}
+
+#if defined(ARROW_HAVE_RUNTIME_AVX2) || defined(ARROW_HAVE_RUNTIME_AVX512)
+
+// Minimum number of aligned uint64_t words (256 bytes / 2048 bits) to amortize
+// runtime SIMD dispatch and vector setup over the inline scalar loop.
+constexpr int64_t kMinSimdCountSetBitsWords = 32;
+
+struct CountSetBitsAlignedDynamic {
+  using FunctionType = int64_t (*)(const uint64_t*, int64_t);
+
+  static constexpr auto targets() {
+    return std::array{
+        DynamicDispatchTarget{DispatchLevel::NONE, &CountSetBitsAlignedScalar},
+#  if defined(ARROW_HAVE_RUNTIME_AVX2)
+        DynamicDispatchTarget{DispatchLevel::AVX2, &CountSetBitsAlignedAvx2},
+#  endif
+#  if defined(ARROW_HAVE_RUNTIME_AVX512)
+        DynamicDispatchTarget{DispatchLevel::AVX512, &CountSetBitsAlignedAvx512},
+#  endif
+    };
+  }
+};
+
+int64_t CountSetBitsAlignedSimd(const uint64_t* u64_data, int64_t aligned_words) {
+  static const DynamicDispatch<CountSetBitsAlignedDynamic> dispatch;
+  return dispatch(u64_data, aligned_words);
+}
+
+#endif
+
+}  // namespace
+
+int64_t CountSetBitsAlignedScalar(const uint64_t* u64_data, int64_t aligned_words) {
+  return CountSetBitsAlignedScalarImpl(u64_data, aligned_words);
+}
 
 int64_t CountSetBits(const uint8_t* data, int64_t bit_offset, int64_t length) {
   constexpr int64_t pop_len = sizeof(uint64_t) * 8;
@@ -54,30 +124,15 @@ int64_t CountSetBits(const uint8_t* data, int64_t bit_offset, int64_t length) {
     // popcount as much as possible with the widest possible count
     const uint64_t* u64_data = reinterpret_cast<const uint64_t*>(p.aligned_start);
     DCHECK_EQ(reinterpret_cast<size_t>(u64_data) & 7, 0);
-    const uint64_t* end = u64_data + p.aligned_words;
-
-    constexpr int64_t kCountUnrollFactor = 4;
-    const int64_t words_rounded =
-        bit_util::RoundDown(p.aligned_words, kCountUnrollFactor);
-    std::array<int64_t, kCountUnrollFactor> count_unroll{};
-
-    // Unroll the loop for better performance
-    for (int64_t i = 0; i < words_rounded; i += kCountUnrollFactor) {
-      // (hand-unrolled as some gcc versions would unnest a nested `for` loop)
-      count_unroll[0] += std::popcount(u64_data[0]);
-      count_unroll[1] += std::popcount(u64_data[1]);
-      count_unroll[2] += std::popcount(u64_data[2]);
-      count_unroll[3] += std::popcount(u64_data[3]);
-      u64_data += kCountUnrollFactor;
+#if defined(ARROW_HAVE_RUNTIME_AVX2) || defined(ARROW_HAVE_RUNTIME_AVX512)
+    if (p.aligned_words >= kMinSimdCountSetBitsWords) {
+      count += CountSetBitsAlignedSimd(u64_data, p.aligned_words);
+    } else {
+      count += CountSetBitsAlignedScalarImpl(u64_data, p.aligned_words);
     }
-    for (int64_t k = 0; k < kCountUnrollFactor; k++) {
-      count += count_unroll[k];
-    }
-
-    // The trailing part
-    for (; u64_data < end; ++u64_data) {
-      count += std::popcount(*u64_data);
-    }
+#else
+    count += CountSetBitsAlignedScalarImpl(u64_data, p.aligned_words);
+#endif
   }
 
   // Account for left over bits (in theory we could fall back to smaller

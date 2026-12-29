@@ -576,6 +576,9 @@ set(ARROW_UTIL_SRCS
     util/utf8.cc
     util/value_parsing.cc)
 
+append_runtime_avx2_src(ARROW_UTIL_SRCS util/bitmap_ops_avx2.cc)
+append_runtime_avx512_src(ARROW_UTIL_SRCS util/bitmap_ops_avx512.cc)
+
 append_runtime_avx2_src(ARROW_UTIL_SRCS util/byte_stream_split_internal_avx2.cc)
 
 append_runtime_sse4_2_src(ARROW_UTIL_SRCS util/byte_stream_split_internal_sse4_2.cc)
