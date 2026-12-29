@@ -39,9 +39,11 @@
 #include "arrow/testing/util.h"
 #include "arrow/type_fwd.h"
 #include "arrow/util/bit_stream_utils_internal.h"
+#include "arrow/util/bitmap_ops_internal.h"
 #include "arrow/util/bitmap_reader.h"
 #include "arrow/util/bitmap_visit.h"
 #include "arrow/util/bitset_stack_internal.h"
+#include "arrow/util/cpu_info.h"
 #include "arrow/util/endian.h"
 #include "arrow/util/test_common.h"
 #include "arrow/util/ubsan.h"
@@ -324,6 +326,134 @@ TEST(BitUtilTests, TestCountSetBits) {
         ASSERT_EQ(expected, result);
       }
     }
+  }
+}
+
+TEST(BitUtilTests, TestCountSetBitsLargeAndBoundaries) {
+  // Exercise every SIMD transition boundary (256B, 512B, 1024B, 2048B and large buffers)
+  // with exact-sized heap allocations so sanitizers catch any over-read.
+  const std::vector<int64_t> byte_sizes = {
+      0,    1,    7,    8,    15,   16,   31,   32,   63,   64,   127,  128,
+      248,  255,  256,  257,  263,  264,  504,  511,  512,  513,  520,  1016,
+      1023, 1024, 1025, 1032, 1535, 1536, 1544, 2040, 2048, 2056, 4096, 16384};
+  const std::vector<int64_t> bit_offsets = {0, 1, 7, 13, 63, 64, 65, 127};
+
+  for (const int64_t nbytes : byte_sizes) {
+    std::vector<uint8_t> exact_buf(static_cast<size_t>(nbytes));
+    if (nbytes > 0) {
+      random_bytes(nbytes, /*seed=*/static_cast<uint32_t>(nbytes + 17), exact_buf.data());
+    }
+    const int64_t total_bits = nbytes * 8;
+    for (const int64_t offset : bit_offsets) {
+      if (offset > total_bits) continue;
+      for (const int64_t trim : {int64_t{0}, int64_t{1}, int64_t{7}, int64_t{65}}) {
+        if (offset + trim > total_bits) continue;
+        const int64_t length = total_bits - offset - trim;
+        const int64_t actual = CountSetBits(exact_buf.data(), offset, length);
+        const int64_t expected = SlowCountBits(exact_buf.data(), offset, length);
+        ASSERT_EQ(expected, actual)
+            << "nbytes=" << nbytes << " offset=" << offset << " length=" << length;
+      }
+    }
+
+    // Also test unaligned base pointers (+1, +3, +7 bytes into the allocation)
+    for (const int64_t ptr_shift : {int64_t{1}, int64_t{3}, int64_t{7}}) {
+      if (nbytes <= ptr_shift) continue;
+      const int64_t avail_bits = (nbytes - ptr_shift) * 8;
+      for (const int64_t offset : {int64_t{0}, int64_t{5}, int64_t{63}}) {
+        if (offset > avail_bits) continue;
+        const int64_t length = avail_bits - offset;
+        const int64_t actual = CountSetBits(exact_buf.data() + ptr_shift, offset, length);
+        const int64_t expected =
+            SlowCountBits(exact_buf.data() + ptr_shift, offset, length);
+        ASSERT_EQ(expected, actual) << "nbytes=" << nbytes << " ptr_shift=" << ptr_shift
+                                    << " offset=" << offset << " length=" << length;
+      }
+    }
+  }
+
+  // Deterministic bit patterns across 4096 bytes (exercises multiple AVX2/AVX-512 rounds)
+  constexpr int64_t kPatternBytes = 4096;
+  std::vector<uint8_t> pattern(kPatternBytes);
+  for (const uint8_t fill : {uint8_t{0x00}, uint8_t{0xff}, uint8_t{0x55}, uint8_t{0xaa},
+                             uint8_t{0x0f}, uint8_t{0xf0}, uint8_t{0x81}}) {
+    std::fill(pattern.begin(), pattern.end(), fill);
+    const int64_t expected = SlowCountBits(pattern.data(), 0, kPatternBytes * 8);
+    ASSERT_EQ(expected, CountSetBits(pattern.data(), 0, kPatternBytes * 8));
+    ASSERT_EQ(SlowCountBits(pattern.data(), 13, kPatternBytes * 8 - 29),
+              CountSetBits(pattern.data(), 13, kPatternBytes * 8 - 29));
+  }
+}
+
+TEST(BitUtilTests, TestCountSetBitsAlignedBackends) {
+  using BackendFn = int64_t (*)(const uint64_t*, int64_t);
+  std::vector<std::pair<std::string, BackendFn>> backends = {
+      {"scalar", &internal::CountSetBitsAlignedScalar},
+  };
+#if defined(ARROW_HAVE_RUNTIME_AVX2) || defined(ARROW_HAVE_RUNTIME_AVX512)
+  const auto* cpu_info = internal::CpuInfo::GetInstance();
+#endif
+#if defined(ARROW_HAVE_RUNTIME_AVX2)
+  if (cpu_info->IsSupported(internal::CpuInfo::AVX2)) {
+    backends.emplace_back("avx2", &internal::CountSetBitsAlignedAvx2);
+  }
+#endif
+#if defined(ARROW_HAVE_RUNTIME_AVX512)
+  if (cpu_info->IsSupported(internal::CpuInfo::AVX512)) {
+    backends.emplace_back("avx512", &internal::CountSetBitsAlignedAvx512);
+  }
+#endif
+
+  // Sweep every word count 0..300 (covering 16-vec, 8-vec, 1-vec, and scalar tail paths)
+  // plus a large multi-round buffer (2055 words = 16440 bytes).
+  std::vector<int64_t> word_counts;
+  for (int64_t w = 0; w <= 300; ++w) {
+    word_counts.push_back(w);
+  }
+  word_counts.push_back(2055);
+
+  for (const int64_t words : word_counts) {
+    std::vector<uint64_t> buf(static_cast<size_t>(words));
+    if (words > 0) {
+      random_bytes(words * 8, /*seed=*/static_cast<uint32_t>(words + 101),
+                   reinterpret_cast<uint8_t*>(buf.data()));
+    }
+    const int64_t expected =
+        SlowCountBits(reinterpret_cast<const uint8_t*>(buf.data()), 0, words * 64);
+
+    for (const auto& [name, fn] : backends) {
+      ASSERT_EQ(expected, fn(buf.data(), words))
+          << "backend=" << name << " words=" << words;
+    }
+
+    // Also verify all-ones and all-zeros for every boundary size (tests CSA carry chain
+    // saturation and weight shifts).
+    if (words > 0 && (words <= 140 || words == 256 || words == 2055)) {
+      std::fill(buf.begin(), buf.end(), ~uint64_t{0});
+      for (const auto& [name, fn] : backends) {
+        ASSERT_EQ(words * 64, fn(buf.data(), words))
+            << "all-ones backend=" << name << " words=" << words;
+      }
+      std::fill(buf.begin(), buf.end(), uint64_t{0});
+      for (const auto& [name, fn] : backends) {
+        ASSERT_EQ(0, fn(buf.data(), words))
+            << "all-zeros backend=" << name << " words=" << words;
+      }
+    }
+  }
+
+  // Single-bit sweep across 128 words (1024 bytes = one full AVX-512 16-vector block
+  // and two full AVX2 16-vector blocks) catches any dropped lane or wrong LUT nibble.
+  std::vector<uint64_t> single_bit(128, 0);
+  for (int64_t w = 0; w < 128; ++w) {
+    for (const int bit : {0, 3, 4, 7, 8, 15, 31, 32, 63}) {
+      single_bit[static_cast<size_t>(w)] = uint64_t{1} << bit;
+      for (const auto& [name, fn] : backends) {
+        ASSERT_EQ(1, fn(single_bit.data(), 128))
+            << "single-bit backend=" << name << " word=" << w << " bit=" << bit;
+      }
+    }
+    single_bit[static_cast<size_t>(w)] = 0;
   }
 }
 
